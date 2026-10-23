@@ -141,7 +141,7 @@ and as the way to check the guards.
      Google Chrome`) — the probe refuses it too unless `--allow-chrome`.
    Install a host once per machine under `~/.ext-dev-loop/browsers/<name>/`, never into the project.
    Never write a browser off without a re-run: "extension SW not found" is, twice out of three,
-   a stale profile (fact 11) or a mistyped timeout — not the browser's fault.
+   stale code from a kept instance (fact 11) or a mistyped timeout — not the browser's fault.
 2. Never attach by SW file name — component extensions run their own SWs. Identify by
    evaluating `chrome.runtime.getManifest().name` per SW target.
 3. `/json/list` entries carry `id` + `webSocketDebuggerUrl` (no `targetId` field).
@@ -179,16 +179,19 @@ and as the way to check the guards.
    measured 2026-09-21, one orphan survived several "closes". probe.mjs now refuses to
    launch when the port answers (`--attach`/`--close`/`--port` are the ways forward), and
    `node scripts/instances.mjs` reports a live port with no registry record.
-11. **A persistent scratch profile can serve a STALE COPY of the unpacked extension.** Measured
-    2026-09-21 on Edge 153: after editing `mass-download/service-core.js`, a run on the profile of an
-    earlier session answered `ReferenceError: mdHistoryGuard is not defined` in the worker and behaved
-    like the code from BEFORE the edit (the exact shape of an older fix), while the very same
-    `--ext` directory, launched on a fresh `--profile`, had the new function. The extension is read
-    from disk at load, but the profile keeps a cached copy of its resources, and the manifest version
-    had not changed. So: after an edit, either launch a NEW `--profile .ext-dev-loop/<name>/profile`,
-    or make the FIRST question of the run a symbol check
-    (`--target sw --eval 'typeof <functionYouJustAdded>'`). A verification that silently tests the
-    previous build is worse than no verification — it reports the OLD behaviour as the new one.
+11. **Stale code has TWO carriers, and the profile dir is not one of them.** A run that answers
+    like the code from BEFORE your edit is either (a) attached to a browser INSTANCE still
+    running from before the edit — `--keep`/`--ask-keep`/attach-resume: the process holds the
+    copy it read at ITS startup — or (b) the worker's SCRIPT CACHE for `importScripts()`-ed
+    sub-scripts (cleared only by reloading the extension itself, see recipe step 4). The old
+    theory that a persistent scratch PROFILE caches the extension was disproved by direct
+    measurement: an old profile + edited disk + a NEW launch loaded the new code, every time.
+    So: after an edit, RELAUNCH (close the kept instance first, then a fresh launch re-reads
+    disk), and when attaching to a kept instance make the FIRST question a symbol check
+    (`--target sw --eval 'typeof <functionYouJustAdded>'`) — the `extension copy: disk vA ==
+    loaded vB` startup line answers "did my edit load" on every run, and warns loudly on a
+    mismatch. A verification that silently tests the previous build is worse than no
+    verification — it reports the OLD behaviour as the new one.
 12. **Firefox is a second engine, not a host.** Measured 2026-09-21 on 155.0.1: no CDP
     at all (404 on `/json/*` with `remote.active-protocols` unset, `=1` and `=3`),
     WebDriver BiDi only, extension contexts unreachable even with
@@ -740,6 +743,33 @@ The siren song of a gate is "I checked it on mocks" — counters on the wire do 
   junctions, never overwrites, warns when `.agents/`/`.claude/` are not gitignored - a committed
   junction is an opaque dir). Safe against loader-import incidents: loaders SKIP `skills/` dirs
   and the skill has no loose scripts at its root.
+
+## Code-proof, auto-arm, and the no-op signature (guest feedback 2026-10-23, Imagus run)
+
+- **A version string can be green while the code under test is a different build.** Measured: a
+  repo sat on one manifest version for 25 commits, and a deliberately broken build printed the
+  identical `extension copy: disk vA == loaded vA`. Worse (re-measured live on 2026-10-23): the
+  SW SOURCE is cached by the profile and survives relaunch - the manifest version is re-read but
+  the worker ran the OLD script. `--code-proof <file>[,<file>]` is the proof that cannot lie:
+  it hashes what the worker COMPILED (`Debugger.getScriptSource`) against the file on disk,
+  prints `code: <file> sha256 <h> == disk (fresh)` or `!= disk (worker is running an OLDER copy)`
+  and exits non-zero on a mismatch unless `--allow-stale`. It runs BEFORE any step - a suite
+  that verifies the old build is worse than no suite - and works through `importScripts()`.
+  Paths are matched against the extension-root URL, so pass them as you type them (cwd-relative).
+- **`msg`/`key` steps on a page now AUTO-ARM the pointer** (two synthetic `mouseMoved` dispatches
+  before the FIRST such step; `"mouse": false` opts out). The mouse doctrine was easy to forget
+  exactly on a live site: the content script arms on first pointer move, a message reached a
+  live SW and a live page with NO listener, and the run was green for 30 s of nothing. Second
+  independent confirmation of the doctrine (this time in a userScripts world): `hasListeners()
+  === false` + the world EXISTS separates "not injected" from "injected, not armed" - `PVI`/
+  `cfg` markers do not.
+- **"initiated" is not delivery.** A reply `{"status":"initiated"}` (any "accepted" reply)
+  means the SENDER accepted, nothing more. "Initiated, then silence" (phase=none, found=0, no
+  error) is the no-op signature: check listeners first (`chrome.runtime.onMessage.hasListeners()`),
+  not the network.
+- **"SW alive" is not "session alive"**: a product's own keepalive can hold its service worker
+  through the whole run (sw=true at every sample, generation unchanged) - aliveness proves
+  nothing about function.
 
 ## Fresh-profile races (measured 2026-10-11, guest run)
 

@@ -42,6 +42,7 @@
 import { spawn, execSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -83,6 +84,8 @@ let EVAL = opt("--eval");
 const EVAL_FILE = opt("--eval-file");
 const OUT_JSON = opt("--out-json");   // P5: write the --eval result to a file instead of digging it out of an escaped log line
 const SERVE = opt("--serve");   // P4 (2026-10-17): "<dir>:<port>" - ephemeral static fixture server INSIDE this run
+const CODE_PROOF = opt("--code-proof");   // P1 (2026-10-23): "<file>[,<file>]" - hash the WORKER'S COMPILED source vs disk
+const ALLOW_STALE = flag("--allow-stale");
 const WORLD = opt("--in", "main");          // "main" | "isolated" (page target only)
 // Where --eval / --wait-for run:
 //   page = a real page's world (a content script's world with --in isolated)
@@ -1074,6 +1077,43 @@ try {
       console.log(`  extension copy: disk v${EXT_MANIFEST.version} == loaded v${loadedV}`);
     }
   }
+  // P1 (guest feedback 2026-10-23, Imagus run): a version string is green while the code under
+  // test is a different build - this repo sat on one manifest version for 25 commits, and a
+  // deliberately broken build printed the identical "disk == loaded" line. The proof is a hash
+  // of what the worker COMPILED (Debugger.getScriptSource), compared with the file on disk.
+  // Works through importScripts() (each imported file is its own script); runs BEFORE any step,
+  // because a suite that verifies the old build is worse than no suite. --allow-stale downgrades.
+  if (CODE_PROOF && EXT_MANIFEST?.background) {
+    const files = CODE_PROOF.split(",").map((f) => f.trim()).filter(Boolean);
+    try { await s.send("Debugger.enable"); } catch {}
+    await sleep(700);   // let scriptParsed batch arrive for already-parsed scripts
+    const scripts = s.raw.filter((m) => m.method === "Debugger.scriptParsed").map((m) => m.params);
+    // NB: Debugger.disable goes AFTER the loop - it invalidates scriptIds.
+    for (const rel of files) {
+      const diskAbs = path.resolve(rel);
+      let diskHash = null;
+      try { diskHash = createHash("sha256").update(fs.readFileSync(diskAbs, "utf8")).digest("hex").slice(0, 16); } catch {}
+      // the script URL is relative to the EXTENSION ROOT (chrome-extension://<id>/background.js),
+      // while the flag path is usually relative to the CWD (extension/background.js) - match both.
+      const relNorm = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+      let relExt = relNorm;
+      try {
+        const abs = path.resolve(rel);
+        if (EXT_ABS && path.resolve(abs).startsWith(path.resolve(EXT_ABS) + path.sep)) relExt = path.relative(path.resolve(EXT_ABS), abs).replace(/\\/g, "/");
+      } catch {}
+      const sp = scripts.find((p) => { const u = (p.url || ""); return u.endsWith(relNorm) || u.endsWith(relExt); });
+      if (!sp) { console.log(`  code: ${rel}  NOT PARSED by the worker (importScripts name mismatch or never imported)${diskHash ? ` - disk sha256 ${diskHash}` : ""}`); continue; }
+      let srcHash = null;
+      try { const r = await s.send("Debugger.getScriptSource", { scriptId: sp.scriptId }); srcHash = createHash("sha256").update(r.scriptSource).digest("hex").slice(0, 16); } catch {}
+      if (srcHash && srcHash === diskHash) console.log(`  code: ${rel}  sha256 ${srcHash}  == disk (fresh)`);
+      else {
+        console.log(`  code: ${rel}  sha256 ${srcHash}  != disk ${diskHash}  (worker is running an OLDER copy)`);
+        console.log(`        a suite that verifies the OLD BUILD is worse than no suite - fix the staleness or pass --allow-stale`);
+        if (!ALLOW_STALE) process.exitCode = 1;
+      }
+    }
+    try { await s.send("Debugger.disable"); } catch {}
+  }
   // The one thing only a human can do - measured 2026-09-19: on Chrome 138+ the
   // "Allow User Scripts" toggle lives on the extension's own details page and CDP
   // cannot drive chrome:// pages. Say it loudly, with the exact next step, because
@@ -1675,6 +1715,19 @@ try {
         if (focused === false) console.log("        WARNING: the page reports no focus - a keydown may be delivered to nobody here");
         console.log("        (if nothing happens: a hotkey reaches nobody until the extension has BOOTED on the page -");
         console.log("         an extension that arms a mousemove listener at load needs a preceding `mouse` step)");
+      }
+      // P2b (guest feedback 2026-10-23): the mouse doctrine is easy to forget EXACTLY when the
+      // page is a whole live site - the content script arms on the first pointer move, so a
+      // message reaches a live page with NO listener and the run "does nothing", green.
+      // Auto-dispatch the two synthetic moves before the FIRST msg/key step on a page target,
+      // unless the step says "mouse": false (or declares its own mouse step before it).
+      if ((step.msg || step.key) && !globalThis.__armed && step.mouse !== false && where !== "sw") {
+        await pg.send("Page.bringToFront").catch(() => {});
+        await pg.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 5, y: 5, button: "none", buttons: 0, pointerType: "mouse" }).catch(() => {});
+        await sleep(120);
+        await pg.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 100, y: 100, button: "none", buttons: 0, pointerType: "mouse" }).catch(() => {});
+        console.log(`  auto-armed: synthetic pointer moves sent (content scripts that arm on first mousemove now see them; "mouse": false opts out)`);
+        globalThis.__armed = true;
       }
       if (step.msg) {
         const json = JSON.stringify(step.msg);
