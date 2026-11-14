@@ -558,6 +558,15 @@ Facts worth keeping:
    unchanged `Version:` line. Relaunching the browser is NOT enough; neither is editing only
    the imported file while the top-level worker script stays byte-identical. Bump the
    version when a run's result has to be attributable to a build.
+   **A reload opens a boot window.** Measured 2026-11-05 (Imagus scan-ab): right after a
+   fire-and-forget `chrome.runtime.reload()` the fresh worker's context exists before its top
+   level finishes, so an immediate evaluate answers `ReferenceError: <product fn> is not defined`
+   on a perfectly healthy extension and a whole arm records nulls. `--eval` and step evaluates
+   now retry a ReferenceError up to twice (0.5s, 1s) inside the 10s after a reload; OUTSIDE that
+   window the error is reported at once, so a typo is never hidden by retries. A zero that came
+   from that window is a race, not a result. Related: SW
+   `performance.getEntriesByType('resource')` DOES see the worker's own fetch() calls - usable as
+   a positive "the resolve happened" signal, NOT as a counter (guest saw it off-by-one vs hovers).
 5. Reproduce on a real page (`--open` or `/json/new`) and drive the page target
    (`Runtime.evaluate` for clicks, `Page.captureScreenshot`). For anything a content
    script does, evaluate in its world — the page's default context will tell you it does
@@ -704,6 +713,11 @@ story, `(async () => …)()` hint):
   evaluate): <exception>`. Works on `sw` and `page`/`ext` steps.
 - Verified live: manifest_version expect 3 → ok, expect 2 → `ASSERT FAILED`, exit 1; page
   `document.querySelectorAll('div').length` expect 999 → FAILED, exit 1.
+- **Predicate forms that silently break:** wrapping an async predicate in parens and CALLING it —
+  `(new Promise(...))()` — throws "(intermediate value) is not a function"; the correct form is a
+  bare `new Promise(...)` expression, the runner awaits it (guest 2026-11-05). And
+  `JSON.stringify` DROPS undefined object values: a probe asserting "field is MISSING" through
+  object shorthand prints `{}` instead of the sentinel — stringify `String(value)` explicitly.
 
 **Mutation proof (H2).** Doctrine "a red test must be proven to bite" now includes the OTHER
 side: after you mutate a product file to redden a test, you must PROVE the file came back
@@ -755,7 +769,11 @@ The siren song of a gate is "I checked it on mocks" — counters on the wire do 
   prints `code: <file> sha256 <h> == disk (fresh)` or `!= disk (worker is running an OLDER copy)`
   and exits non-zero on a mismatch unless `--allow-stale`. It runs BEFORE any step - a suite
   that verifies the old build is worse than no suite - and works through `importScripts()`.
-  Paths are matched against the extension-root URL, so pass them as you type them (cwd-relative).
+  Paths may be given extension-root-relative or CWD-relative: the disk side is resolved against
+  the EXTENSION ROOT first, then the CWD. If either side is unreadable the proof prints
+  `PROOF UNAVAILABLE: disk unreadable (...); tried <paths>` and exits non-zero - a proof that
+  cannot prove never accuses the build (2026-11-05: a CWD-relative read made every Windows run
+  print `!= disk null (worker is running an OLDER copy)` while the worker served the new code).
 - **`msg`/`key` steps on a page now AUTO-ARM the pointer** (two synthetic `mouseMoved` dispatches
   before the FIRST such step; `"mouse": false` opts out). The mouse doctrine was easy to forget
   exactly on a live site: the content script arms on first pointer move, a message reached a
@@ -791,7 +809,13 @@ also mix startup lines into a step's window - read it with that in mind (or add 
    to the click (guest-measured 2026-10-12: separate sw-step activation -> `0 items`; the
    attach to the popup page re-activates the popup). Activate the target tab **in the SAME eval
    that clicks** - one `target:"ext"` step:
-   `(async () => { const t = (await chrome.tabs.query({})).find(x => x.url.includes("127.0.0.1:9811")); await chrome.tabs.update(t.id, {active:true}); document.getElementById("chrome-download-btn").click(); })()`.
+   `(async () => { const t = (await chrome.tabs.query({})).find(x => x.url.includes("127.0.0.1:9811")); await chrome.tabs.update(t.id, {active:true}); })()`
+   then click with a REAL input step (`msg` with the button's selector), never `el.click()` —
+   measured 2026-10-31 (Triangle Downloader): a JS click bypasses hit-testing, so a button under a
+   transparent overlay or scrolled outside the viewport still "works" and two green E2E runs were
+   false positives; real `Input.dispatchMouseEvent` plus an `elementFromPoint` gate turned a
+   flaky "1 of 3" into a deterministic repro. Also: `getBoundingClientRect()` of a feed container
+   that sits outside the viewport says nothing about whether the control is clickable.
 3. Click the product's real button from `target:"ext"`, then check the FILES in
    `.ext-dev-loop/downloads` - more reliable than `chrome.downloads.search` and needs no `wait`.
 4. Read the product's own state (`chrome.storage.local.get(...)`) from a `target:"sw"` step -

@@ -85,6 +85,10 @@ const EVAL_FILE = opt("--eval-file");
 const OUT_JSON = opt("--out-json");   // P5: write the --eval result to a file instead of digging it out of an escaped log line
 const SERVE = opt("--serve");   // P4 (2026-10-17): "<dir>:<port>" - ephemeral static fixture server INSIDE this run
 const CODE_PROOF = opt("--code-proof");   // P1 (2026-10-23): "<file>[,<file>]" - hash the WORKER'S COMPILED source vs disk
+// Set when this process fires a fire-and-forget chrome.runtime.reload(); evalIn()
+// uses it to retry a ReferenceError that lands in the worker's boot window
+// (guest feedback 2026-11-05).
+let SW_RELOAD_AT = 0;
 const ALLOW_STALE = flag("--allow-stale");
 const WORLD = opt("--in", "main");          // "main" | "isolated" (page target only)
 // Where --eval / --wait-for run:
@@ -919,14 +923,28 @@ async function resolveWorld(pageUrl, { create = true, world: wantWorld = WORLD }
 const evalIn = async (session, expression, contextId, { label = "" } = {}) => {
   const params = { expression, returnByValue: true, awaitPromise: true };
   if (contextId) params.contextId = contextId;
-  const r = await session.send("Runtime.evaluate", params);
-  if (r && r.exceptionDetails) {
-    const text = r.exceptionDetails.exception?.description || r.exceptionDetails.text;
-    console.error(`  exception${label ? ` (${label})` : ""}: ${text}`);
-    process.exitCode = 1;
-    return { ok: false, error: text };
+  // Guest feedback 2026-11-05 (Imagus scan-ab run): after a fire-and-forget
+  // chrome.runtime.reload() the fresh worker's context exists BEFORE its top level
+  // finishes, so the first evaluate can answer "X is not defined" while the
+  // extension is perfectly healthy - and a whole arm then records nulls. Retry a
+  // ReferenceError inside the post-reload window (product-agnostic: no ready-symbol
+  // flag needed). Outside that window a ReferenceError is a real error - report it
+  // at once instead of hiding it behind retries.
+  for (let attempt = 0; ; attempt++) {
+    const r = await session.send("Runtime.evaluate", params);
+    if (r && r.exceptionDetails) {
+      const text = r.exceptionDetails.exception?.description || r.exceptionDetails.text;
+      const bootRace = /is not defined|before initialization|ReferenceError/.test(String(text || ""));
+      if (attempt < 2 && bootRace && Date.now() - SW_RELOAD_AT < 10_000) {
+        await sleep(attempt === 0 ? 500 : 1000);
+        continue;
+      }
+      console.error(`  exception${label ? ` (${label})` : ""}: ${text}`);
+      process.exitCode = 1;
+      return { ok: false, error: text };
+    }
+    return { ok: true, value: r?.result?.value };
   }
-  return { ok: true, value: r?.result?.value };
 };
 // `JSON.stringify(undefined)` is `undefined`, so the old one-liner threw
 // "Cannot read properties of undefined (reading 'slice')" on any step whose eval
@@ -1090,22 +1108,44 @@ try {
     const scripts = s.raw.filter((m) => m.method === "Debugger.scriptParsed").map((m) => m.params);
     // NB: Debugger.disable goes AFTER the loop - it invalidates scriptIds.
     for (const rel of files) {
-      const diskAbs = path.resolve(rel);
-      let diskHash = null;
-      try { diskHash = createHash("sha256").update(fs.readFileSync(diskAbs, "utf8")).digest("hex").slice(0, 16); } catch {}
-      // the script URL is relative to the EXTENSION ROOT (chrome-extension://<id>/background.js),
-      // while the flag path is usually relative to the CWD (extension/background.js) - match both.
       const relNorm = rel.replace(/\\/g, "/").replace(/^\.\//, "");
+      // Guest feedback 2026-11-05 (Imagus run, Windows): the disk side used to be
+      // `path.resolve(rel)` - CWD-relative. A run started from the project root
+      // printed `sha256 <worker> != disk null (worker is running an OLDER copy)` on
+      // EVERY run, though the worker served the new code: the read failed silently
+      // and the null verdict read as staleness. Resolve against the EXTENSION ROOT
+      // first (the space the worker's script URLs live in), then CWD.
+      const triedDisk = [...new Set([
+        ...(EXT_ABS ? [path.resolve(EXT_ABS, relNorm)] : []),
+        path.resolve(rel),
+      ])];
+      let diskAbs = null;
+      let diskHash = null;
+      let diskErr = "";
+      for (const p of triedDisk) {
+        try { diskHash = createHash("sha256").update(fs.readFileSync(p, "utf8")).digest("hex").slice(0, 16); diskAbs = p; break; }
+        catch (e) { diskErr = (e && e.code) || String(e); }
+      }
+      // the script URL is relative to the EXTENSION ROOT (chrome-extension://<id>/background.js),
+      // while the flag path may be extension-root-relative OR CWD-relative - match both.
       let relExt = relNorm;
-      try {
-        const abs = path.resolve(rel);
-        if (EXT_ABS && path.resolve(abs).startsWith(path.resolve(EXT_ABS) + path.sep)) relExt = path.relative(path.resolve(EXT_ABS), abs).replace(/\\/g, "/");
-      } catch {}
+      if (diskAbs && EXT_ABS && path.resolve(diskAbs).startsWith(path.resolve(EXT_ABS) + path.sep))
+        relExt = path.relative(path.resolve(EXT_ABS), diskAbs).replace(/\\/g, "/");
       const sp = scripts.find((p) => { const u = (p.url || ""); return u.endsWith(relNorm) || u.endsWith(relExt); });
       if (!sp) { console.log(`  code: ${rel}  NOT PARSED by the worker (importScripts name mismatch or never imported)${diskHash ? ` - disk sha256 ${diskHash}` : ""}`); continue; }
       let srcHash = null;
-      try { const r = await s.send("Debugger.getScriptSource", { scriptId: sp.scriptId }); srcHash = createHash("sha256").update(r.scriptSource).digest("hex").slice(0, 16); } catch {}
-      if (srcHash && srcHash === diskHash) console.log(`  code: ${rel}  sha256 ${srcHash}  == disk (fresh)`);
+      let srcErr = "";
+      try { const r = await s.send("Debugger.getScriptSource", { scriptId: sp.scriptId }); srcHash = createHash("sha256").update(r.scriptSource).digest("hex").slice(0, 16); }
+      catch (e) { srcErr = (e && e.message) || String(e); }
+      if (!diskHash || !srcHash) {
+        // Honest failure: NO staleness verdict when one side is unreadable - a proof
+        // that cannot prove must not accuse the build (guest feedback 2026-11-05:
+        // `!= disk null` was a false alarm on every Windows run).
+        console.log(`  code: ${rel}  PROOF UNAVAILABLE: ${!diskHash ? `disk unreadable (${diskErr}); tried ${triedDisk.join(" , ")}` : `worker source unreadable (${srcErr})`}; worker sha256 ${srcHash || "?"}`);
+        if (!ALLOW_STALE) process.exitCode = 1;
+        continue;
+      }
+      if (srcHash === diskHash) console.log(`  code: ${rel}  sha256 ${srcHash}  == disk (fresh)`);
       else {
         console.log(`  code: ${rel}  sha256 ${srcHash}  != disk ${diskHash}  (worker is running an OLDER copy)`);
         console.log(`        a suite that verifies the OLD BUILD is worse than no suite - fix the staleness or pass --allow-stale`);
@@ -1183,7 +1223,7 @@ try {
           // 2026-10-07: the loop stalled right here and an orphan Edge survived
           // with an empty state file). Fire it, wait a bounded moment, move on.
           await Promise.race([
-            s.send("Runtime.evaluate", { expression: "chrome.runtime.reload()" }).catch(() => {}),
+            (SW_RELOAD_AT = Date.now(), s.send("Runtime.evaluate", { expression: "chrome.runtime.reload()" }).catch(() => {})),
             sleep(2000),
           ]);
           try { s.ws.close(); } catch {}
@@ -1216,6 +1256,7 @@ try {
   } catch (e) { console.log(`  (grant check failed: ${(e && e.message) || e})`); }
 
   if (RELOAD) {
+    SW_RELOAD_AT = Date.now();
     await s.send("Runtime.evaluate", { expression: "chrome.runtime.reload()" }).catch(() => {});
     try { s.ws.close(); } catch {}
     const f2 = await findSW(found.target.id, undefined, swFoundOnce);
