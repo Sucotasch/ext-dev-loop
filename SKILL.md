@@ -236,6 +236,10 @@ Rules that keep the exchange alive across projects and harnesses:
 - Responses must be SELF-CONTAINED: the guest may work without the prior exchange (another
   project, no shared history) — open with a one-line digest per previously closed finding
   they may have missed, so nothing needs to be hunted down in another project's dirs.
+- **A file can carry SEVERAL reports.** A guest appends a new report to the last file rather than
+  opening one per day (measured 2026-12-03: a `Guest report #2 — 2026-11-28` sat unanswered under
+  an older `## Maintainer reply`). Look for a reply AFTER the LAST guest heading — a grep for the
+  reply marker anywhere in the file reports "answered" for exactly the stale case.
 - End every response asking for the unfiltered dump: 3-10 lines of "what I had to figure
   out beyond the task", no value judgment at capture — usefulness appears at the reader's
   time of need, not the writer's time of writing; let the reader grep, not the writer
@@ -861,6 +865,39 @@ The siren song of a gate is "I checked it on mocks" — counters on the wire do 
 - **"SW alive" is not "session alive"**: a product's own keepalive can hold its service worker
   through the whole run (sw=true at every sample, generation unchanged) - aliveness proves
   nothing about function.
+
+## Hover engines, popups and migrations (guest report #2, 2026-11-28 — Imagus run)
+
+- **Aiming is the pointer step, never a synthetic event.** Engines that follow the REAL cursor
+  (Imagus and its kin) ignore `dispatchEvent(new MouseEvent("mouseover"))` for aiming: measured,
+  a synthetic pair on the right element still matched the nav link under the real cursor. Aim with
+  `"mouse": true, "mouseAt": "#css-selector"` (`x`/`y` also work). `mouseAt` must be a STRING; a
+  function expression used to match nothing and fall back to (100,100) — a silent wrong aim. It
+  now throws: `"mouseAt" must be a CSS selector string` / `"mouseAt" matched no element: …`.
+- **An explicit `mouse` step is the arm.** The auto-arm before the first `msg`/`key` used to fire
+  even after a real mouse step, jumping the pointer to (5,5)/(100,100) and re-firing hover on
+  whatever sits there: for a hover product that closed the popup the mouse step had just opened,
+  and the next key landed on a different state with no toast and no error. Fixed: a `mouse` step
+  sets the armed flag, so a popup→key sequence needs no `"mouse": false`. Verified on a fixture:
+  hover #t at (400,280) → `key: Shift+A` → `{open:true, pos:[[400,280]]}`, pointer never moved.
+- **Closed shadow roots hide toasts from both viewport shots and DOM asserts.** A message node
+  inside the popup's closed shadow, in a `transform` ancestor, resolves `position: fixed` against
+  the popup box, so a screenshot shows it at the wrong place or not at all. Practical signals:
+  absence of the failure-path `console.error`, plus state read through the product's own API
+  (`cfg.get`). Do not promise a screenshot for a toast that lives there.
+- **A version-pinned migration cannot be simulated by `--reload`** — reload keeps the version, so
+  `previousVersion` never matches the pinned value. A version-AGNOSTIC migration (exact old default
+  strings as the guard, fires on every update) is fully verifiable. Recipe, three invocations
+  because setting the old value must precede the reload: (1) set-old through the product API,
+  (2) a separate `--reload` run, (3) a read step. A same-script read defeats the point.
+- **A fresh-profile boot can list no service worker at all** (idle MV3). The WAKE by opening an
+  extension page is no longer `--attach`-only: any run that knows the extension id retries once
+  after opening `chrome-extension://<id>/…`, then reports `no service worker for "<name>" after Ns`.
+- **Ready-gate pattern for project harnesses** (the probe's `evalIn` retry lives inside the probe,
+  so a hand-rolled `chrome.runtime.reload()` poll still races a half-initialised worker). Copy this
+  into the project harness: poll a cheap symbol the worker sets at the END of its top level
+  (`globalThis.__ready === true`), and on `ReferenceError` for up to ~3 s re-evaluate; never treat
+  the first `ReferenceError` after a reload as a product defect.
 
 ## Fresh-profile races (measured 2026-10-11, guest run)
 

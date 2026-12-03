@@ -759,7 +759,7 @@ async function findSW(seenId = null, name = SW_NAME, seenBefore = swFoundOnce) {
   // dies on "SW not found" before the run can wake it - the message then misdirects to a stale
   // profile. Waking it ourselves is measured to work: opening ANY extension page brings the
   // worker back (guest-verified). Try that once before giving up.
-  if (ATTACH) {
+  if (ATTACH || globalThis.__extId) {
     try {
       const pages = (await list()).filter((t) => t.type === "page" && t.url.startsWith("chrome-extension://"));
       const wakeUrl = (pages[0] && pages[0].url)
@@ -1707,12 +1707,18 @@ try {
       // listener that needs movement unsatisfied.
       if (step.mouse) {
         let mx = step.x, my = step.y;
+        if (step.mouseAt !== undefined && typeof step.mouseAt !== "string") {
+          throw new Error(`"mouseAt" must be a CSS selector string, got ${typeof step.mouseAt} - synthetic events cannot aim a hover engine anyway`);
+        }
         if (step.mouseAt && (mx === undefined || my === undefined)) {
           const at = await pg.send("Runtime.evaluate", {
             expression: `(()=>{const e=document.querySelector(${JSON.stringify(step.mouseAt)});if(!e)return null;const r=e.getBoundingClientRect();return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)})})()`,
             contextId: ctx.id, returnByValue: true,
           }).then((x) => x?.result?.value).catch(() => null);
-          try { const o = JSON.parse(at); if (o) { mx = o.x; my = o.y; } } catch {}
+          let found = false;
+          try { const o = JSON.parse(at); if (o) { mx = o.x; my = o.y; found = true; } } catch {}
+          // Falling back to 100,100 aimed at nothing and looked like a successful aim.
+          if (!found) throw new Error(`"mouseAt" matched no element: ${step.mouseAt}`);
         }
         if (typeof mx !== "number") mx = 100;
         if (typeof my !== "number") my = 100;
@@ -1721,6 +1727,11 @@ try {
         await sleep(120);
         await pg.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: mx, y: my, button: "none", buttons: 0, pointerType: "mouse" }).catch(() => {});
         console.log(`  mouse: moved to ${mx},${my}` + (step.mouseAt ? ` (center of ${step.mouseAt})` : "") + " - the page's own mousemove listeners see this");
+        // An explicit mouse step IS the arm. Auto-arming again before a later msg/key
+        // would jump the pointer to (5,5)/(100,100) and re-fire hover on whatever sits
+        // there — for a hover-driven product that closes the popup the mouse step just
+        // opened and the next key lands on the wrong state, silently (guest #2, 2026-11-28 A).
+        globalThis.__armed = true;
       }
       // A REAL key press in the page. Needed because some extensions can only be
       // driven from inside the page (this one starts its scan on Ctrl+Q through its
