@@ -133,6 +133,8 @@ export async function main(argv) {
   // always lands in its own "<name>-ff/profile" unless --profile is given explicitly.
   const DEFAULT_PROFILE = path.join(process.cwd(), ".ext-dev-loop", `${path.basename(EXT_ABS || "ext")}-ff`, "profile");
   const PROFILE = path.resolve(opt("--profile", DEFAULT_PROFILE));
+  const DL_DIR = path.resolve(opt("--downloads", path.join(PROFILE, "downloads")));
+  const SYSTEM_ACCESS = flag("--system-access");
   const isUnder = (child, parent) => {
     const rel = path.relative(path.resolve(parent), path.resolve(child));
     return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
@@ -226,7 +228,9 @@ export async function main(argv) {
   };
   const results = [];
   const jsErrors = [];
+  const downloads = [];
   const contextsSeen = [];
+  const ctxUrls = new Map();
   let failed = 0;
   let askBlocked = false;
   let ws = null, seq = 0, sessionId = null, extId = null, pageCtx = null, lastUrl = null;
@@ -256,7 +260,11 @@ export async function main(argv) {
   let child = null;
   const doRun = async () => {
     fs.mkdirSync(PROFILE, { recursive: true });
+    fs.mkdirSync(DL_DIR, { recursive: true });
+    // Destination is set through BiDi (browser.setDownloadBehavior) below; writing
+    // profile prefs here raced a still-closing previous browser and hit EPERM.
     const launchArgs = ["--no-remote", "--profile", PROFILE, "--remote-debugging-port", String(PORT)];
+    if (SYSTEM_ACCESS) launchArgs.unshift("-remote-allow-system-access");
     if (HEADLESS) launchArgs.unshift("--headless");
     launchArgs.push("about:blank");
     child = spawn(ff, launchArgs, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -300,6 +308,14 @@ export async function main(argv) {
         else p.resolve(msg.result);
         return;
       }
+      if (msg.method === "browsingContext.downloadWillBegin" || msg.method === "browsingContext.downloadEnd") {
+        const p = msg.params || {};
+        if (msg.method === "browsingContext.downloadEnd") {
+          downloads.push({ download: p.download, status: p.status, filepath: p.filepath || null });
+          out("download", `${p.status} ${p.filepath || "(no path)"}`);
+        } else out("download", `start ${p.suggestedFilename || p.download}`);
+        return;
+      }
       if (msg.method === "log.entryAdded") {
         const p = msg.params || {};
         const text = p.text != null ? p.text : (p.args || []).map((a) => a.value).join(" ");
@@ -308,7 +324,7 @@ export async function main(argv) {
         // smoke printed "page ?" for our own console.log round-trip), so fall back to
         // the page this run is sitting on, and never print a bare "?" when the page
         // was navigated by a step.
-        const src = asText(p.source && p.source.url) || lastUrl;
+        const src = asText(p.source && p.source.url) || ctxUrls.get(p.source && p.source.context) || lastUrl;
         out("page " + (src ? hostOf(src) : "(no source)"), String(text).slice(0, 400));
       }
     };
@@ -316,6 +332,13 @@ export async function main(argv) {
     const sess = await send("session.new", { capabilities: { alwaysMatch: {} } });
     sessionId = sess.sessionId;
     await send("session.subscribe", { events: ["log.entryAdded"] });
+    // Download control: the object form is the only one BiDi accepts
+    // (measured: a bare "allowed" string is rejected with "Expected downloadBehavior to be an object").
+    try {
+      await send("browser.setDownloadBehavior", { downloadBehavior: { type: "allowed", destinationFolder: DL_DIR } });
+      await send("session.subscribe", { events: ["browsingContext.downloadWillBegin", "browsingContext.downloadEnd"] });
+      out("ff", "downloads -> " + DL_DIR);
+    } catch (e) { out("ff", "download control unavailable: " + e.message); }
     out("ff", `session ${sessionId} (BiDi) - browser v${ffVersion}`);
 
     if (EXT_ABS) {
@@ -333,6 +356,7 @@ export async function main(argv) {
       const all = flatContexts(tree);
       for (const c of all) {
         if (!contextsSeen.some((s) => s.context === c.context)) { contextsSeen.push(c); }
+        if (c.url) ctxUrls.set(c.context, c.url);
       }
       out("step", `${label}: ${all.length} tab(s)`);
       for (const c of all) out("tab", `${c.url}   (${c.context})`);
@@ -378,6 +402,55 @@ export async function main(argv) {
         const txt = r && r.type === "string" ? r.value : (r && r.value != null ? String(r.value) : "");
         return JSON.parse(txt || '{"challenge":false}');
       } catch { return { challenge: false, probeFailed: true }; }
+    };
+
+    // ── input, downloads, extension pages ───────────────────────────────────
+    // Measured 2026-12-03 on Firefox 157.0.1: pointerMove/Down/Up and keyDown/Up are
+    // honored (a real click flipped window.hits 0->1 and hover fired mouseover), while
+    // input.performActions on a moz-extension:// context is REFUSED ("does not support
+    // browsing contexts in privileged scope") — so extension pages can be opened and
+    // screenshotted, never clicked or evaluated.
+    const KEY_CODES = { Control: "\uE009", Shift: "\uE008", Alt: "\uE00A", Meta: "\uE03D",
+      Esc: "\uE00C", Escape: "\uE00C", Enter: "\uE007", Tab: "\uE004", Backspace: "\uE003",
+      ArrowUp: "\uE013", ArrowDown: "\uE015", ArrowLeft: "\uE012", ArrowRight: "\uE014",
+      Space: " " };
+    const keyActions = (spec) => {
+      const combos = Array.isArray(spec) ? spec : [spec];
+      const acts = [];
+      for (const combo of combos) {
+        const parts = String(combo).split("+").map((s) => s.trim()).filter(Boolean);
+        const mods = parts.filter((x) => KEY_CODES[x]).map((x) => KEY_CODES[x]);
+        const key = KEY_CODES[parts[parts.length - 1]] || parts[parts.length - 1];
+        for (const m of mods) acts.push({ type: "keyDown", value: m });
+        acts.push({ type: "keyDown", value: key }, { type: "keyUp", value: key });
+        for (const m of mods.reverse()) acts.push({ type: "keyUp", value: m });
+      }
+      return acts;
+    };
+    const pointerAt = async (ctx, st) => {
+      let x = Number(st.x), y = Number(st.y);
+      if (st.selector) {
+        const r = await realmFor(ctx).then((realm) => evalIn(realm, `(() => { const e = document.querySelector(${JSON.stringify(st.selector)}); if (!e) return null; const r = e.getBoundingClientRect(); return JSON.stringify({x: r.left + r.width / 2, y: r.top + r.height / 2}); })()`, false));
+        const txt = r && r.type === "string" ? r.value : null;
+        if (!txt) throw new Error("selector not found: " + st.selector);
+        const c = JSON.parse(txt); x = c.x; y = c.y;
+      }
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("mouse needs {x,y} or {selector}");
+      const acts = [{ type: "pointerMove", x, y, origin: "viewport" }];
+      if (st.click === true) acts.push({ type: "pointerDown", button: 0 }, { type: "pointerUp", button: 0 });
+      await send("input.performActions", { context: ctx, actions: [{ type: "pointer", id: "mouse", parameters: { pointerType: "mouse" }, actions: acts }] });
+      await send("input.releaseActions", { context: ctx }).catch(() => {});
+      return { x, y, clicked: st.click === true };
+    };
+    const extBase = async () => {
+      const tree = await send("browsingContext.getTree", {});
+      const all = flatContexts(tree);
+      for (const c of all) if (c.url) ctxUrls.set(c.context, c.url);
+      const mx = all.find((c) => String(c.url).startsWith("moz-extension://"));
+      if (!mx) throw new Error("no moz-extension page is open; the add-on opens one itself, so check the tab list");
+      // moz-extension://<uuid> has origin "null" in the URL spec: build the base by hand.
+      const u = new URL(String(mx.url));
+      return { origin: u.protocol + "//" + u.host, context: mx.context, url: mx.url };
     };
 
     // ── the steps: --script wins, otherwise one --eval / --url ───────────────
@@ -480,6 +553,65 @@ export async function main(argv) {
           }
         }
 
+        if (st.mouse) {
+          const ctx = pageCtx;
+          if (!ctx) throw new Error("mouse needs a page: give the step a url first");
+          entry.kind = "mouse"; entry.result = await pointerAt(ctx, st.mouse);
+          out("step", `${label} mouse -> ${JSON.stringify(entry.result)}`);
+        }
+        if (st.key) {
+          const ctx = pageCtx;
+          if (!ctx) throw new Error("key needs a page: give the step a url first");
+          await send("input.performActions", { context: ctx, actions: [{ type: "key", id: "kb", actions: keyActions(st.key) }] });
+          await send("input.releaseActions", { context: ctx }).catch(() => {});
+          entry.kind = "key"; entry.result = String(st.key);
+          out("step", `${label} key -> ${entry.result}`);
+        }
+        if (st.downloads) {
+          const files = fs.existsSync(DL_DIR) ? fs.readdirSync(DL_DIR).filter((f) => !f.endsWith(".part")) : [];
+          const sizes = files.map((f) => ({ file: f, bytes: fs.statSync(path.join(DL_DIR, f)).size }));
+          entry.kind = "downloads"; entry.result = sizes;
+          out("step", `${label} downloads: ${files.length} file(s) in ${DL_DIR}`);
+          for (const s of sizes) out("download", `  ${s.file}  ${s.bytes} B`);
+          const want = st.downloads && st.downloads.expect;
+          if (typeof want === "number" && files.length !== want) {
+            failed++;
+            entry.error = `expected ${want} download(s), found ${files.length}`;
+            out("step", `${label} ${entry.error}`);
+          }
+        }
+        if (st.ext) {
+          // Measured 2026-12-03: BiDi refuses BOTH navigation to and input on a
+          // moz-extension:// context ("not allowed in this context" / "privileged scope"),
+          // so the only thing a run can do is find the page the add-on opened itself
+          // and screenshot it. `path` is kept for the day Firefox lifts the restriction.
+          const base = await extBase();
+          const target = base.origin + "/" + String(st.ext.path || "").replace(/^\/+/, "");
+          entry.kind = "ext"; entry.result = { url: base.url, target };
+          out("step", `${label} ext page is open: ${base.url}`);
+          if (st.ext.path && !String(base.url).includes(String(st.ext.path))) {
+            out("step", `${label} NOTE: the open page is not ${st.ext.path}; Firefox does not allow navigating to moz-extension://, click your way there in --visible`);
+          }
+          if (st.ext.shot) {
+            const shot = await send("browsingContext.captureScreenshot", { context: base.context });
+            const file = path.resolve(String(st.ext.shot));
+            fs.mkdirSync(path.dirname(file), { recursive: true });
+            fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+            entry.result.shot = file;
+            out("step", `${label} ext shot -> ${file}`);
+          }
+        }
+        if (st.private) {
+          const uc = await send("browser.createUserContext", {});
+          const tabN = await send("browsingContext.create", { type: "tab", userContext: uc.userContext });
+          if (st.private.url) {
+            await send("browsingContext.navigate", { context: tabN.context, url: st.private.url, wait: "complete" });
+            lastUrl = st.private.url;
+          }
+          entry.kind = "private"; entry.result = { userContext: uc.userContext, context: tabN.context, url: st.private.url || null };
+          out("step", `${label} private -> ${JSON.stringify(entry.result)}`);
+        }
+
         if (st.delay && !st.wait) { await sleep(st.delay); }
 
         if (st.contexts) { await showContexts(label + " contexts"); listedAt = i; }
@@ -539,8 +671,9 @@ export async function main(argv) {
   if (JSON_OUT) {
     console.log(JSON.stringify({
       engine: "firefox", browser: ff, version: ffVersion, profile: PROFILE,
-      extension: EXT_ABS, extId, sessionId, steps: results, jsErrors,
+      extension: EXT_ABS, extId, sessionId, steps: results, jsErrors, downloads,
       contexts: contextsSeen.map((c) => ({ context: c.context, url: c.url })),
+      downloadsDir: DL_DIR,
       failed, killedPid,
     }, null, 2));
   } else {

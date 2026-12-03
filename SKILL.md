@@ -244,6 +244,44 @@ Rules that keep the exchange alive across projects and harnesses:
   knowledge.md): host/harness facts absent from `~/.ext-dev-loop/LOCAL.md` get pulled in;
   project-domain facts stay in the guest's project.
 
+## Publishing the harness (GitHub + the pub clone)
+
+The farm copy (`~/.agents/skills/ext-dev-loop`) is not a git repo. The published repo is a
+separate clone at `~/.agents-vendor/ext-dev-loop-pub` -> `github.com/Sucotasch/ext-dev-loop`
+(branch `master`; it also carries LICENSE/README/references the farm copy does not have).
+
+After changing the harness:
+
+1. `diff -rq <pub> <skill> --exclude=.git` — it names exactly the drift; copy only those files
+   in (`SKILL.md`, `scripts/*.mjs`), never the whole tree.
+2. Commit in the house style: `add <letter>-batch (guest feedback <date>, <project> run)`,
+   one bullet per fix plus how it was verified live.
+3. `git push origin HEAD`, then PROVE the remote moved:
+   `git ls-remote origin refs/heads/master` must show the new sha (the push output alone can
+   read as success while you are looking at a stale local ref; the branch here is `master`).
+4. The user tracks this repo — a fix left uncommitted for weeks gets noticed. If the working
+   tree carries foreign WIP, commit ONLY the harness files and say what was left out.
+
+## Testing a harness fix without the product repo
+
+A probe.mjs change is proven on a throwaway MV3 fixture in the scratch dir — no product
+checkout, no login, no real site. Minimum that exercises the real paths:
+
+    ext/manifest.json   {"manifest_version":3,"name":"fb-repro","version":"1.0.0",
+                         "background":{"service_worker":"background.js"}}
+    ext/service-core.js self.coreFn = () => 'core-ok';            // importScripts target
+    ext/background.js   importScripts('service-core.js'); + a deliberately slow top-level init
+
+- Run from a cwd that is NOT the extension root, passing an absolute `--ext`: that is the
+  exact shape that exposed the CWD-relative disk read in `--code-proof`.
+- A slow top-level init (`setTimeout(() => { self.productFn = () => 'ready'; }, 1200)`)
+  reproduces the reload boot window on demand: a control run WITHOUT `--reload` must answer
+  `ReferenceError: productFn is not defined`, and the `--reload` run must succeed.
+- `--profile` must sit under a `.ext-dev-loop` root (the safety gate refuses anything else) —
+  omit it and the probe uses `<cwd>/.ext-dev-loop/<ext>/profile`.
+- Reproduce BEFORE patching and keep both transcripts: the guest's report is the control, and
+  the fix counts only when your run reproduced the exact wrong line first.
+
 ## Run the loop
 
 **Start with `scripts/doctor.mjs`** — it answers "will the loop work here, for this
@@ -384,7 +422,9 @@ therefore read from the manifest (or asked of the worker when attaching).
 
 `--script <file>` takes a JSON array of steps; each step is
 `{ note?, target?: page|sw|ext, url?, in?: main|isolated, eval?, msg?, wait?,
-waitTimeout?, delay?, shot? }` and is executed in order, printing `[step i/N]` plus
+waitTimeout?, delay?, shot? }` and is executed in order; the Firefox backend adds
+`mouse?`, `key?`, `downloads?`, `ext?`, `private?` (see its section).
+, printing `[step i/N]` plus
 the result. A real 6-step run against Imagus Reborn MD asked the worker for its
 module state, its action title and a `chrome.storage.session` key, called
 `sieveUrlFor()` inside the worker, then opened the extension's own options page,
@@ -541,6 +581,37 @@ Facts worth keeping:
   refusal (exit 2) for anything else, shutdown by the pid tree it spawned, and
   `--close` only for an instance the registry names.
 
+### Measured 2026-12-03 on Firefox 157.0.1: input, downloads, private contexts, extension pages
+
+The 2026-12-01 guest report asked for a live FF harness. What the protocol actually gives:
+
+| Works (measured) | How |
+|---|---|
+| **pointer** — move, hover, click | `input.performActions` with `pointerMove`/`pointerDown`/`pointerUp`, then `input.releaseActions`. Verified on a `file://` page: `mouseover` fired and `window.hits` went 0 → 1. `mouse: {x,y}` or `mouse: {selector}`; clicking is opt-in (`click: true`). |
+| **keyboard** | `input.performActions` `keyDown`/`keyUp` with code points (Control `\uE009`, Shift `\uE008`, Alt `\uE00A`, Meta `\uE03D`). `key: "Ctrl+Q"` or an array of combos; the page saw `["Control","q"]`. |
+| **downloads, pinned to scratch** | `browser.setDownloadBehavior` with an OBJECT: `{downloadBehavior:{type:"allowed", destinationFolder:"<scratch>"}}`. A bare `"allowed"` is rejected (`Expected downloadBehavior to be an object`). Events `browsingContext.downloadWillBegin`/`downloadEnd` carry `filepath`. `--downloads <dir>`; step `downloads: {expect: N}` fails the run on a count mismatch. Verified: click → `one.png` 70 B in the scratch dir, exit 0. |
+| **private window** | `browser.createUserContext` (NOT `browsingContext.createUserContext` — that command does not exist in 157), then `browsingContext.create {type:"tab", userContext}`. Step `private: {url}`. |
+| **console attribution** | `log.entryAdded` carries `source.context`; the backend now maps context → URL (it used to fall back to the page it was sitting on). |
+
+| Refused (measured, with the error) | Consequence |
+|---|---|
+| `script.evaluate` / `script.getRealms` in a `moz-extension://` context | without `-remote-allow-system-access`: *"System access is required"*; WITH it: *"does not support browsing contexts in privileged scope"*. The extension's own pages cannot be evaluated — the CDP-style `--target ext` / `--msg` driver has no FF twin. |
+| `browsingContext.navigate` to a `moz-extension://` URL | *"Navigation … is not allowed in this context"*. An extension page can only be **discovered** in the tab list (the add-on opens it itself) and reported, never opened by the test. |
+| `input.performActions` / `captureScreenshot` on that context | same privileged-scope refusal, with and without system access. |
+
+**`userScripts` stays a human handover.** No programmatic grant path was found: the grant lives
+behind `about:addons`, which is itself a privileged page, and a temporary add-on is reinstalled
+on every run. Measured consequence: with the Imagus FF tree installed and its options page open,
+hovering a real image produced **no** `[Imagus album]` line and no content-script effect — the
+extension is inert exactly as the guest report says. The harness can prove *that* it is inert
+(a hover that yields nothing plus a clean stderr), which is the honest signal; it cannot grant.
+Unknown, needs one human run: whether a grant made in a `--visible` run survives the next
+temporary install on the same `--profile`.
+
+**Still the right front door for this workload:** `--script` with `url` → `mouse` → `delay` →
+`eval` (assert the page-side effect) → `downloads {expect}` → `ext {shot}` is a complete
+acceptance run *up to* the grant; after a human grants, the same script exercises the product.
+
 ## Dev iteration recipe
 
 1. `--dry-run`: confirm host, version, profile, extension name. Nothing opens.
@@ -590,10 +661,12 @@ Facts worth keeping:
 - **Firefox:** whether `script.evaluate` with `target: {sandbox}` reaches a page's
   user-script world. Worth one experiment the day the userScripts grant can be given
   without a click; today the registration never happens, so there is nothing to target.
-- **Firefox:** why a temporary install with `userScripts` as a REQUIRED permission still
-  left the API undefined (the startup notice kept firing). The API's state could not be
-  read from inside because extension contexts are unreachable — this needs the grant,
-  not more probing.
+- **Firefox:** whether a `userScripts` grant, once given by hand in a `--visible` run,
+  survives the next temporary install on the same `--profile`. Measured 2026-12-03: the API
+  is not reachable from any context the protocol exposes, so only the product's behaviour
+  (a hover that produces nothing) can tell granted from ungranted.
+- **Firefox:** whether `script.evaluate` with `target: {sandbox}` reaches a page's user-script
+  world. Still open: the sandbox needs the grant first, and the grant cannot be automated.
 
 - Whether an MV3 SW without an attach still goes away on the documented ~30 s idle
   teardown. Only "it survives while attached" was measured here (70 s on 2026-09-19, 75 s
