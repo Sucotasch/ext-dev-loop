@@ -240,6 +240,10 @@ Rules that keep the exchange alive across projects and harnesses:
   opening one per day (measured 2026-12-03: a `Guest report #2 — 2026-11-28` sat unanswered under
   an older `## Maintainer reply`). Look for a reply AFTER the LAST guest heading — a grep for the
   reply marker anywhere in the file reports "answered" for exactly the stale case.
+- `scripts/feedback-sweep.mjs` answers "is anything unanswered?" over the whole dir: a file is
+  answered only when a reply heading comes AFTER its LAST guest heading, and the script exits 1
+  when something is missing. Run it before saying the correspondence is handled — a grep for the
+  reply marker answers "answered" for exactly the stale case this rule exists for.
 - End every response asking for the unfiltered dump: 3-10 lines of "what I had to figure
   out beyond the task", no value judgment at capture — usefulness appears at the reader's
   time of need, not the writer's time of writing; let the reader grep, not the writer
@@ -612,6 +616,28 @@ extension is inert exactly as the guest report says. The harness can prove *that
 Unknown, needs one human run: whether a grant made in a `--visible` run survives the next
 temporary install on the same `--profile`.
 
+**The required-permission trick does not work on Firefox 157 (guest-measured 2026-12-18).** A
+test-only copy that moves `userScripts` into `permissions` and empties `optional_permissions`
+gets no API: the background's `chrome.runtime.getManifest().permissions` comes back without
+`userScripts`, `chrome.permissions.contains({permissions:["userScripts"]})` → `false`, and
+`typeof chrome.userScripts` / `typeof browser.userScripts` → `undefined`. Do not burn a run on
+that edit; the grant is requested through `permissions.request` from the options page, which
+BiDi cannot click.
+
+**Partial bypass — label it partial (guest-measured 2026-12-18).** Injecting the same
+`content_scripts` in a test copy's manifest (isolated world) does exercise content scripts, DOM
+matching, `title` clearing and the background transform — but `Function()`/`AsyncFunction`
+inside that world throws `call to Function() blocked by CSP` even when the page sends
+`Content-Security-Policy: script-src 'self' 'unsafe-eval'` and the extension sets
+`content_security_policy.extension_pages` with `'unsafe-eval'` (the page realm can eval). Rule
+compilation / async-rule resolution stays untested: a partial bypass, never product coverage.
+
+**A silent extension: local HTTP diagnostics are the fallback.** Extension-background
+`console.error` did not reach the probe's stderr or `log.entryAdded` in one guest run (stderr
+empty, exit 0). Reading state worked through a test-only background
+`fetch("http://127.0.0.1:<fixture>/__diag?...")` to a local fixture server — use that channel
+when an extension is silent and stderr is clean.
+
 **Still the right front door for this workload:** `--script` with `url` → `mouse` → `delay` →
 `eval` (assert the page-side effect) → `downloads {expect}` → `ext {shot}` is a complete
 acceptance run *up to* the grant; after a human grants, the same script exercises the product.
@@ -669,8 +695,6 @@ acceptance run *up to* the grant; after a human grants, the same script exercise
   survives the next temporary install on the same `--profile`. Measured 2026-12-03: the API
   is not reachable from any context the protocol exposes, so only the product's behaviour
   (a hover that produces nothing) can tell granted from ungranted.
-- **Firefox:** whether `script.evaluate` with `target: {sandbox}` reaches a page's user-script
-  world. Still open: the sandbox needs the grant first, and the grant cannot be automated.
 
 - Whether an MV3 SW without an attach still goes away on the documented ~30 s idle
   teardown. Only "it survives while attached" was measured here (70 s on 2026-09-19, 75 s
@@ -880,11 +904,19 @@ The siren song of a gate is "I checked it on mocks" — counters on the wire do 
   and the next key landed on a different state with no toast and no error. Fixed: a `mouse` step
   sets the armed flag, so a popup→key sequence needs no `"mouse": false`. Verified on a fixture:
   hover #t at (400,280) → `key: Shift+A` → `{open:true, pos:[[400,280]]}`, pointer never moved.
+- **Activation-key hover: press the key, not a modifier bit.** With `actTrigger:"ctrl"`,
+  `Input.dispatchMouseEvent({type:"mouseMoved", modifiers:2})` at the same coordinates did NOT
+  fire the product's activation branch; `Input.dispatchKeyEvent` with `Control` keyDown did (and
+  loaded the popup). For modifier-gated hover tests send the keyDown, then move the pointer
+  (guest-measured 2026-12-18).
 - **Closed shadow roots hide toasts from both viewport shots and DOM asserts.** A message node
   inside the popup's closed shadow, in a `transform` ancestor, resolves `position: fixed` against
   the popup box, so a screenshot shows it at the wrong place or not at all. Practical signals:
   absence of the failure-path `console.error`, plus state read through the product's own API
-  (`cfg.get`). Do not promise a screenshot for a toast that lives there.
+  (`cfg.get`). Do not promise a screenshot for a toast that lives there. CDP can still see into
+  it: `DOM.getDocument({depth:-1, pierce:true})` + `DOM.getAttributes` returned `#imagus-popup`
+  (display:block; width:544px; height:726px) and `#imagus-img` here (guest-measured 2026-12-18);
+  the page realm's `querySelector` cannot reach those nodes.
 - **A version-pinned migration cannot be simulated by `--reload`** — reload keeps the version, so
   `previousVersion` never matches the pinned value. A version-AGNOSTIC migration (exact old default
   strings as the guard, fires on every update) is fully verifiable. Recipe, three invocations
@@ -1062,6 +1094,11 @@ dir, 0 in the owner's, same run).
 - **Reserve a port range for the harness, sub-ranged per script.** The lab uses **9793-9831**:
   `rule34-*` 9801-9817, `scan-ab` 9821, `net-probe` 9823. Picking a port ad hoc is how a probe ends up
   attached to someone else's browser (fact 10).
+- **One launch per persistent `--user-data-dir` at a time (guest-measured 2026-12-18).** Two
+  probes on the same profile but different CDP ports collided: the second failed `no CDP endpoint
+  on 9998 after 150 s (browser killed)` and left Chrome processes behind; a sequential rerun
+  passed. A launcher's `freeProfile(port)` only frees the port it is about to use — serialise
+  runs that share a profile, or give each run a profile copy.
 
 ## 2026-10-10 — deleting a scratch profile that refuses to die (measured, the hard way)
 
@@ -1085,6 +1122,13 @@ rmdir /s /q <stale-dir>.kill
 Renaming forces NTFS to REWRITE the parent index entry — the exact entries that were torn — and
 deletion then goes through. A rename that also fails is the true "still locked" case; retry after
 closing holders, not with more permission tools.
+
+Measured on a scratch Firefox profile here: the rename went through while `rm -rf` still answered
+"Permission denied" for every file — i.e. the torn-index case, not a lock, even though two stray
+`python.exe` had just been killed on the theory that they held it. After the rename, reset the
+attributes of the whole tree and delete from PowerShell:
+`Get-ChildItem -Recurse -Force | %{ $_.Attributes = 'Normal' }` then `Remove-Item -Recurse -Force`.
+Do not take ownership or elevate first: neither addresses the cause and both hide which case it was.
 
 Prevention is cheaper than the cure, and it is already the skill's rule: never let a run die holding
 a live browser. `Browser.close` through the CDP endpoint, wait for it, and only then touch the
