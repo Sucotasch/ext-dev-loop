@@ -593,12 +593,22 @@ export async function main(argv) {
             out("step", `${label} NOTE: the open page is not ${st.ext.path}; Firefox does not allow navigating to moz-extension://, click your way there in --visible`);
           }
           if (st.ext.shot) {
-            const shot = await send("browsingContext.captureScreenshot", { context: base.context });
-            const file = path.resolve(String(st.ext.shot));
-            fs.mkdirSync(path.dirname(file), { recursive: true });
-            fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
-            entry.result.shot = file;
-            out("step", `${label} ext shot -> ${file}`);
+            // guest report 2026-12-21: without -remote-allow-system-access Firefox refuses
+            // captureScreenshot on a moz-extension:// context ("System access is required")
+            // and the step counted as FAILED. It is a known limitation, not a product defect:
+            // report it as a skip unless the caller explicitly asked for --system-access.
+            if (!SYSTEM_ACCESS) {
+              entry.result.shot = null;
+              entry.result.shotSkipped = "needs --system-access (-remote-allow-system-access)";
+              out("step", `${label} ext shot SKIPPED: Firefox needs -remote-allow-system-access for a moz-extension:// screenshot (pass --system-access; unverified there)`);
+            } else {
+              const shot = await send("browsingContext.captureScreenshot", { context: base.context });
+              const file = path.resolve(String(st.ext.shot));
+              fs.mkdirSync(path.dirname(file), { recursive: true });
+              fs.writeFileSync(file, Buffer.from(shot.data, "base64"));
+              entry.result.shot = file;
+              out("step", `${label} ext shot -> ${file}`);
+            }
           }
         }
         if (st.private) {

@@ -83,6 +83,9 @@ let EVAL = opt("--eval");
 // `$` and backticks all get eaten before node sees them). Pass a file instead.
 const EVAL_FILE = opt("--eval-file");
 const OUT_JSON = opt("--out-json");   // P5: write the --eval result to a file instead of digging it out of an escaped log line
+const NET = flag("--net");             // guest report 2026-12-22: Network events from page + SW targets, one row per request
+const NET_JSON = opt("--net-json");    // write the --net rows to this JSON file
+const AUTO_GRANT = !flag("--no-auto-grant"); // Chromium: flip the userScripts gate via chrome.developerPrivate (guest report 2026-12-22)
 const SERVE = opt("--serve");   // P4 (2026-10-17): "<dir>:<port>" - ephemeral static fixture server INSIDE this run
 const CODE_PROOF = opt("--code-proof");   // P1 (2026-10-23): "<file>[,<file>]" - hash the WORKER'S COMPILED source vs disk
 // Set when this process fires a fire-and-forget chrome.runtime.reload(); evalIn()
@@ -284,7 +287,7 @@ const list = () => fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.jso
 // line, which makes the loop look broken exactly when it worked.
 const SESSIONS = new Set();
 const closeAll = () => { for (const s of SESSIONS) { try { s.ws.close(); } catch {} } SESSIONS.clear(); };
-function attach(url) {
+function attach(url, opts = {}) {
   return new Promise((res, rej) => {
     const ws = new WebSocket(url);
     let id = 0; const pending = new Map(); const raw = []; const handlers = [];
@@ -292,7 +295,7 @@ function attach(url) {
       ws, raw, handlers,
       send: (m, p = {}) => new Promise((r) => { const i = ++id; pending.set(i, r); ws.send(JSON.stringify({ id: i, method: m, params: p })); }),
       on: (fn) => handlers.push(fn),
-    }; SESSIONS.add(session); res(session); };
+    }; SESSIONS.add(session); res(session); if (opts.net) netHook(session, opts.net); };
     ws.onerror = () => rej(new Error("ws error"));
     ws.onmessage = (ev) => {
       const m = JSON.parse(ev.data);
@@ -336,6 +339,54 @@ const fmt = (m) => {
   return null;
 };
 const drain = (s) => { const out = []; for (const m of s.raw.splice(0)) { const l = fmt(m); if (l) out.push(l); } return out; };
+
+// ── --net: protocol / address family / redirect / CORS, per request ──────────
+// Console logs show the product's own error but not WHY a fetch failed. The guest's
+// transport-skew bug (CFT h2 over IPv6 vs installed Edge h3/QUIC over IPv4) was
+// visible ONLY through Network events on the SERVICE WORKER target, not the page one.
+// `--net` attaches Network to page + SW targets and prints one row per request at exit.
+const NET_ROWS = [];
+function netHook(session, label) {
+  session.on((m) => {
+    try {
+      if (m.method === "Network.requestWillBeSent") {
+        const rq = m.params.request || {};
+        const rr = m.params.redirectResponse;
+        let row = NET_ROWS.find((x) => x.id === m.params.requestId && x.label === label && !x.status && !x.fail);
+        if (!row) { row = { label, id: m.params.requestId, method: rq.method, url: rq.url }; NET_ROWS.push(row); }
+        if (rr) row.redirectedFrom = rr.status + ((rr.headers && (rr.headers.location || rr.headers.Location)) ? " -> " + String(rr.headers.location || rr.headers.Location).slice(0, 140) : "");
+        if (m.params.type) row.type = m.params.type;
+      } else if (m.method === "Network.responseReceived") {
+        const r = m.params.response || {};
+        const row = NET_ROWS.find((x) => x.id === m.params.requestId && x.label === label && !x.status);
+        if (row) {
+          row.status = r.status; row.protocol = r.protocol || null;
+          row.ip = r.remoteIPAddress || null; row.port = r.remotePort || null;
+          if (r.fromDiskCache) row.cache = true;
+        } else NET_ROWS.push({ label, id: m.params.requestId, url: r.url, status: r.status, protocol: r.protocol, ip: r.remoteIPAddress });
+      } else if (m.method === "Network.loadingFailed") {
+        const row = NET_ROWS.find((x) => x.id === m.params.requestId && x.label === label && !x.fail);
+        if (row) {
+          row.fail = m.params.errorText || "failed";
+          if (m.params.corsErrorStatus) row.cors = m.params.corsErrorStatus.corsError || String(m.params.corsErrorStatus);
+          if (m.params.blockedReason) row.blocked = m.params.blockedReason;
+        }
+      }
+    } catch { /* telemetry must never break the run */ }
+  });
+  session.send("Network.enable").catch(() => {});
+  console.log(`  net: Network domain enabled on ${label}`);
+}
+function netReport() {
+  if (!NET || !NET_ROWS.length) return;
+  console.log(`\nnet: ${NET_ROWS.length} request(s)`);
+  for (const r of NET_ROWS.slice(0, 80)) {
+    const bits = [r.status || (r.fail ? "FAIL " + r.fail : "..."), r.protocol || "", r.ip || ""].filter(Boolean).join(" ");
+    console.log(`  net ${r.label}: ${r.method || "GET"} ${shortUrl(r.url)}  ${bits}${r.redirectedFrom ? "  [" + r.redirectedFrom + "]" : ""}${r.cors ? "  CORS:" + r.cors : ""}`);
+  }
+  if (NET_JSON) { try { fs.writeFileSync(NET_JSON, JSON.stringify(NET_ROWS, null, 1)); console.log(`  net-json: ${NET_JSON}`); } catch {} }
+}
+process.on("exit", netReport);
 
 // ── console with host attribution ────────────────────────────────────────────
 // A line without a host is a line you cannot act on: the same error text can come
@@ -876,7 +927,7 @@ async function resolveWorld(pageUrl, { create = true, world: wantWorld = WORLD }
     }
   }
   if (!target) throw new Error(`no page target for ${pageUrl}`);
-  const pg = await attach(target.webSocketDebuggerUrl);
+  const pg = await attach(target.webSocketDebuggerUrl, { net: "page" });
   pg.targetId = target.id;
   await pg.send("Runtime.enable");
   let ctxs = [];
@@ -1043,7 +1094,7 @@ try {
     }
   }
 
-  let s = await attach(found.target.webSocketDebuggerUrl);
+  let s = await attach(found.target.webSocketDebuggerUrl, { net: "sw" });
   await s.send("Runtime.enable");
   // The documented availability check: CALL a method inside try/catch. Merely
   // reading the property is not a probe - on Chrome/Chromium < 138 the property
@@ -1158,6 +1209,12 @@ try {
   // "Allow User Scripts" toggle lives on the extension's own details page and CDP
   // cannot drive chrome:// pages. Say it loudly, with the exact next step, because
   // an extension whose content scripts never registered looks perfectly alive.
+  // ── Chromium: the userScripts gate IS scriptable (guest report 2026-12-22) ────
+  // "No CDP route" is true for browser flags but false for the extensions page's own
+  // chrome.developerPrivate API: attach to a chrome://extensions target, flip the
+  // toggle from its realm, reload the extension. Measured by the guest on Edge 159
+  // (updateExtensionConfiguration.userScriptsAccess) and CFT 137
+  // (updateProfileConfiguration.inDeveloperMode). Firefox has no such API: handover stays.
   // ── the userScripts grant: the ONE thing this tool cannot click for you ─────
   // Chrome/Edge >= 138 gate the userScripts API on a PER-EXTENSION, PER-PROFILE
   // toggle on the extension's own details page. There is no flag, no policy and
@@ -1170,6 +1227,40 @@ try {
   //      script context reloads, so the grant becomes visible only after a reload.
   // Hence the loop below: open the exact page, then poll by RELOADING the worker
   // and re-reading the API, so the run resumes by itself the moment it is granted.
+  async function devPrivateAutoGrant(extId, globalGate) {
+    try {
+      // Edge serves its extensions page as edge://extensions, not chrome:// (measured 2026-12-28)
+      const scheme = host && host.name === "edge" ? "edge" : "chrome";
+      const url = `${scheme}://extensions/${extId ? `?id=${extId}` : ""}`;
+      await fetch(`http://127.0.0.1:${PORT}/json/new?${encodeURIComponent(url)}`, { method: "PUT" }).catch(() => {});
+      let t = null;
+      for (let i = 0; i < 20 && !t; i++) {
+        await sleep(300);
+        t = (await list()).find((x) => x.type === "page" && /^(chrome|edge):\/\/extensions/.test(String(x.url)));
+      }
+      if (!t) return { ok: false, error: "no chrome://extensions target appeared" };
+      const es = await attach(t.webSocketDebuggerUrl);
+      await es.send("Runtime.enable");
+      const setExpr = globalGate
+        ? `await cb((c2) => chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode: true}, c2));`
+        : (extId
+          ? `await cb((c2) => chrome.developerPrivate.updateExtensionConfiguration({extensionId: ${JSON.stringify(extId)}, userScriptsAccess: true}, c2));`
+          : `return JSON.stringify({ok:false, error:"no extension id - cannot use the per-extension toggle"});`);
+      const reloadExpr = extId ? `await cb((c2) => chrome.developerPrivate.reload(${JSON.stringify(extId)}, {failQuietly: false}, c2));` : "";
+      const expr = `(async () => { try {
+        if (!chrome.developerPrivate) return JSON.stringify({ok:false, error:"chrome.developerPrivate is not available in this realm"});
+        const cb = (fn) => new Promise((res, rej) => fn(() => { const e = chrome.runtime.lastError; e ? rej(new Error(e.message)) : res(true); }));
+        ${setExpr}
+        ${reloadExpr}
+        return JSON.stringify({ok:true});
+      } catch (e) { return JSON.stringify({ok:false, error:String((e && e.message) || e)}); } })()`;
+      const r = await es.send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true })
+        .catch((e) => ({ result: { value: JSON.stringify({ ok: false, error: String((e && e.message) || e) }) } }));
+      try { es.ws.close(); } catch {}
+      const out = JSON.parse((r && r.result && r.result.value) || "{}");
+      return out && out.ok ? { ok: true } : { ok: false, error: out.error || "unknown" };
+    } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+  }
   try {
     // H-1 (guest feedback 2026-10-10): the grant gate applies ONLY when the extension
     // DECLARES the userScripts permission. `chrome.userScripts === undefined` when the
@@ -1184,6 +1275,9 @@ try {
     } else if (!stObj.userscriptAPI) {
       const why = (stObj.userScriptsError || "") + "";
       const globalGate = /developer mode/i.test(why);
+      const auto = AUTO_GRANT ? await devPrivateAutoGrant(extId, globalGate) : { ok: false, error: "--no-auto-grant" };
+      if (auto.ok) console.log(`  AUTO-GRANT: chrome.developerPrivate ${globalGate ? "profile Developer mode" : `userScriptsAccess for ${extId}`} ON + extension reloaded`);
+      else if (!/--no-auto-grant/.test(auto.error || "")) console.log(`  auto-grant unavailable (${auto.error}) - falling back to the manual handover`);
       if (GRANT_TIMEOUT <= 0) {
         console.log(`  GRANT NEEDED: chrome.userScripts is UNAVAILABLE in this profile - the extension's`);
         console.log(`        user scripts will NOT register until the browser's own gate is open.`);
@@ -1191,6 +1285,7 @@ try {
         console.log(`        extension may legitimately need its human. Everything measured below is valid`);
         console.log(`        for the parts that do not depend on user scripts.`);
       } else {
+      if (!auto.ok) {
       console.log(`  GRANT NEEDED: chrome.userScripts is UNAVAILABLE in this profile - the extension's`);
       console.log(`        user scripts will NOT register until the browser's own gate is open:`);
       console.log(globalGate
@@ -1211,6 +1306,7 @@ try {
       }
       console.log(`        this is a ONE-TIME click for this profile (${PROFILE}); the grant is stored in it,`);
       console.log(`        so keep the profile and no later run will need it. Waiting up to ${Math.round(GRANT_TIMEOUT / 1000)}s for it...`);
+      }
       const g0 = Date.now();
       let granted = false;
       while (Date.now() - g0 < GRANT_TIMEOUT) {
@@ -1232,7 +1328,7 @@ try {
           const s2 = await attach(f2.target.webSocketDebuggerUrl);
           await s2.send("Runtime.enable");
           const chk = await Promise.race([
-            s2.send("Runtime.evaluate", { expression: "!!(chrome.userScripts && chrome.userScripts.executeScript)", returnByValue: true }),
+            s2.send("Runtime.evaluate", { expression: "!!(chrome.userScripts && (typeof chrome.userScripts.execute === \"function\" || typeof chrome.userScripts.executeScript === \"function\" || typeof chrome.userScripts.getScripts === \"function\"))", returnByValue: true }),
             sleep(5000).then(() => null),
           ]);
           if (chk?.result?.value) { granted = true; s = s2; break; }
@@ -1839,7 +1935,7 @@ try {
   try {
     for (const t of (await list()).filter((x) => x.type === "page").slice(0, 5)) {
       try {
-        const pg = await attach(t.webSocketDebuggerUrl);
+        const pg = await attach(t.webSocketDebuggerUrl, { net: "page" });
         await pg.send("Runtime.enable");
         targets.push({ label: shortUrl(t.url), session: pg, ctxById: new Map() });
       } catch {}

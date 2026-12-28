@@ -319,7 +319,13 @@ Flags that matter and when:
   when the manifest DECLARES `userScripts` — for extensions without that permission the run
   skips the gate entirely (their content scripts come from `content_scripts`, not userScripts).
   `--grant-timeout 0` prints the gate state and CONTINUES without waiting (no details page
-  opened, exit code untouched).
+  opened, exit code untouched). On Chromium hosts the probe now flips the gate itself via
+  `chrome.developerPrivate` before waiting (see "First-install specifics"); `--no-auto-grant`
+  turns that off. Firefox stays manual.
+- `--net` / `--net-json <file>`: attach the CDP `Network` domain to the page + service-worker
+  targets and print one row per request at exit (status, protocol h2/h3, remote IP, redirect hop,
+  loadingFailed, corsErrorStatus). Use it when a fetch fails silently or when a lab result must
+  be compared with the installed browser (see "Network diagnostics" below).
 - `--msg` / `--target ext` need a REAL extension page as the driver. Candidates, in order:
   `options_ui.page` / `options_page` / `action.default_popup`. If the manifest names none,
   the tool fails loudly ("no extension page known") — it never invents `options.html`.
@@ -638,9 +644,55 @@ empty, exit 0). Reading state worked through a test-only background
 `fetch("http://127.0.0.1:<fixture>/__diag?...")` to a local fixture server — use that channel
 when an extension is silent and stderr is clean.
 
+**The grant DOES persist across runs, and the open question is answered (guest-measured 2026-12-21, FF 157.0.1).**
+A manual handover once (options page → allow) creates `<profile>/extension-store-userscripts/data.safe.bin`;
+a separate later run on the same `--profile` with a fresh temporary install of the same add-on id
+had content scripts active (hover → `html > .imagus`, title cleared, `/pic1.png` fetched, 0 JS errors).
+A granted profile can be reused; the marker file is the machine-readable proof the grant happened.
+Two handover notes: (a) with plain `--script` a `url` step creates a fixture tab that takes focus
+from the auto-opened options tab — keep the options tab in front until the human clicks (close the
+initial about:blank tab in a hand-held BiDi session, or run the human step before any fixture nav);
+(b) right after "Ready" a hover may still read `host:false` for a moment — wait for the options
+banner / re-run on the granted profile instead of calling it a failed grant. The options page also
+auto-opens on later runs despite a persisted grant — do not infer "not granted" from its presence.
+`ext: {shot}` without `--system-access` is now reported as SKIPPED (known limitation), not a failed
+step; with `--system-access` it is still unverified.
+
 **Still the right front door for this workload:** `--script` with `url` → `mouse` → `delay` →
 `eval` (assert the page-side effect) → `downloads {expect}` → `ext {shot}` is a complete
 acceptance run *up to* the grant; after a human grants, the same script exercises the product.
+
+## Network diagnostics: `--net`, and CFT lab != installed browser (guest report #4, 2026-12-22)
+
+- **`--net`** (new): attaches the CDP `Network` domain to the page target AND the service-worker
+  target and prints one row per request at exit — status, `protocol` (h2/h3), `remoteIPAddress`,
+  redirect hop (`redirectResponse`), `loadingFailed` text and `corsErrorStatus`; `--net-json <file>`
+  writes the rows as JSON. Measured 2026-12-28: SW `fetch('https://example.com/')` printed
+  `net sw: GET example.com/ 200 h2 [2606:4700:10::…]`; a page nav printed its row too. The SW
+  target is the one that matters — the guest's transport bug (CFT h2/IPv6 vs installed Edge
+  h3/QUIC/IPv4) was visible ONLY through `Network` on the service-worker target.
+- **CFT lab is not network-equivalent to the installed browser.** On a dual-stack machine (WARP:
+  IPv4 104.28.200.0/24, IPv6 2a09:bac*): CFT 137/141 — fresh profile, all lab flags removed —
+  still sent its `/player` request over HTTP/2 to IPv6, while installed Edge 159 on its real
+  default profile used HTTP/3 (QUIC) over IPv4. `--disable-quic` flipped Edge to h2/IPv6, matching
+  CFT. `--disable-background-networking`, `--disable-features=NetworkServiceSandbox` and the old
+  profile were ruled out one by one. The mismatch is LATENT: a lab 206 proves nothing when a
+  mirror enforces `ipbypass` (302 `cms_redirect` → cross-origin redirect carries `Origin: null`;
+  an origin-matched DNR `Access-Control-Allow-Origin` then fails). On network-sensitive tests,
+  measure protocol/address family with `--net` and use `--disable-quic` as the control.
+- **`--browser edge --profile <scratch>` is NOT the system Edge.** The installed browser's default
+  profile refuses `--remote-debugging-port` ("DevTools remote debugging requires a non-default
+  data directory"). The only CDP route to the real profile: close the browser (0 processes), make
+  an NTFS junction `<scratch>/… → %LOCALAPPDATA%\Microsoft\Edge\User Data`, launch
+  `msedge.exe --user-data-dir=<junction> --remote-debugging-port=…`, close via `Browser.close`,
+  then remove ONLY the junction (`cmd /c rmdir <junction>`; never delete the target). Edge profile
+  files (`Preferences`, extension manifests) answer EPERM to Node/PowerShell reads even with 0
+  processes — use CDP / `edge://extensions`. After launch an extension may report DISABLED before
+  ENABLED: poll `state` and `userScriptsAccess.isActive`.
+- **CFT selection prefers the newest `cft-*`** in `~/.ext-dev-loop/browsers` — downloading
+  `cft-141` silently changes the host a later run picks. Pin with `pinned-cft:` in LOCAL.md
+  (the probe's launch line prints the exact version and path) and pass `--browser` explicitly
+  when comparing versions.
 
 ## Dev iteration recipe
 
@@ -965,13 +1017,24 @@ also mix startup lines into a step's window - read it with that in mind (or add 
 
 ## First-install specifics (gated permissions)
 
-- `userScripts` is not auto-granted; the SW logs `chrome.userScripts API not available`
-  until the user flips *Allow user scripts* in the host's extensions page (`chrome://extensions` for
-  Chrome for Testing / Chrome, `edge://extensions` for Edge). Probe it in the SW
-  context with `!!(chrome.userScripts && chrome.userScripts.executeScript)`.
-- CDP cannot drive `chrome://` pages, so the one-time grant is manual: the user clicks
-  the toggle once in the visible window, the agent watches for the API (or reloads) and
-  continues.
+- `userScripts` is not auto-granted by the browser, but on Chromium hosts the probe now flips it
+  itself: open the extensions page (`chrome://extensions/` for CFT/Chrome, `edge://extensions/` for
+  Edge — the scheme differs, measured 2026-12-28), evaluate in that page's realm
+  `chrome.developerPrivate.updateExtensionConfiguration({extensionId, userScriptsAccess:true})`
+  (per-extension toggle, Chrome/Edge >= 138) or
+  `chrome.developerPrivate.updateProfileConfiguration({inDeveloperMode:true})` (global gate,
+  CFT/Chromium < 138), then `chrome.developerPrivate.reload(id, {failQuietly:false})`.
+  `--no-auto-grant` disables it. Verified live 2026-12-28: CFT 137 fresh profile (global gate) and
+  installed Edge (per-extension gate) — AUTO-GRANT → GRANT DETECTED → `!!chrome.userScripts.execute`
+  true. Firefox has no such API: the handover stays manual (`permissions.request` from the
+  extension's options page; see the Firefox section).
+- Probe the API by calling it (`chrome.userScripts.getScripts()` in try/catch), never by property
+  access. For "is the grant there" checks use `typeof chrome.userScripts.execute` — Chrome
+  exposes `execute`, NOT `executeScript` (Firefox's has `executeScript`). A poll for `executeScript`
+  on Chromium never becomes true: measured 2026-12-28, the old poll loop spun forever after a
+  successful grant.
+- CDP cannot click `chrome://` UI; the auto-grant goes through the extensions page's own
+  `chrome.developerPrivate` API via `Runtime.evaluate`, which does work.
 
 ## Safety rails
 
@@ -979,7 +1042,8 @@ also mix startup lines into a step's window - read it with that in mind (or add 
   relaunch.
 - Never paste passwords into the chat — log in by hand in the scratch window.
 - `chrome://` pages: read state through the extension's own APIs or rendered text; do
-  not automate the settings UI.
+  not automate the settings UI. (One exception: the userScripts grant auto-flip through
+  `chrome.developerPrivate` — a single documented switch, nothing else.)
 ## 2026-10-07 — measured: the grant is per-profile, and four defects this tool had
 
 - **`--headless=new` is not a safe spelling.** On Edge 154 it produced a VISIBLE window that stole
@@ -1120,8 +1184,19 @@ rmdir /s /q <stale-dir>.kill
 ```
 
 Renaming forces NTFS to REWRITE the parent index entry — the exact entries that were torn — and
-deletion then goes through. A rename that also fails is the true "still locked" case; retry after
-closing holders, not with more permission tools.
+deletion then goes through. A rename that also fails is either a real holder (check the process
+table; a process whose CWD is the dir blocks its rename with `[WinError 32]`) or the
+delete-pending state below — and a failed `rm -rf` is what PUT it there, so never try
+`rm -rf` first on a profile you intend to rename.
+
+**Torn index vs delete-pending: one more probe separates them.** If `Rename-Item`/`os.rename`
+answer `WinError 5` AND creating a file inside the directory also fails (`PermissionError`),
+nothing is holding it — an earlier recursive delete started, could not finish at a moment a
+handle was open, and Windows now refuses rename/delete/create on the whole subtree until the
+pending delete drains. No process shows up because by now the handles are gone. Stop retrying
+(`mv`, `Rename-Item`, `os.rename` all fail identically) and leave it alone: it disappears after
+a reboot. Report it as stuck, not as deleted. Only the rename-succeeds case is the torn index
+that needs the attribute reset + PowerShell delete above.
 
 Measured on a scratch Firefox profile here: the rename went through while `rm -rf` still answered
 "Permission denied" for every file — i.e. the torn-index case, not a lock, even though two stray
